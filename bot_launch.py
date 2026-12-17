@@ -2,13 +2,15 @@ import requests
 import os
 import random
 import json
+import time
+import html
 from datetime import datetime, timezone
 from deep_translator import GoogleTranslator
 
 # ============================================================
 # ⚙️ НАСТРОЙКИ
 # ============================================================
-TELEGRAM_TOKEN = os.getenv('TELEGRAM_TOKEN')
+TELEGRAM_TOKEN  = os.getenv('TELEGRAM_TOKEN')
 YOUTUBE_API_KEY = os.getenv('YOUTUBE_API_KEY')
 NASA_API_KEY    = os.getenv('NASA_API_KEY')
 CHANNEL_NAME    = '@vladislav_space'
@@ -74,32 +76,64 @@ MARTI_FACTS = [
     "Самый старый свет во Вселенной — реликтовое излучение — возник спустя 380 тысяч лет после Большого взрыва."
 ]
 
-def get_youtube_live(query):
-    if not YOUTUBE_API_KEY: return None
-    url = f"https://www.googleapis.com/youtube/v3/search?part=snippet&eventType=live&type=video&q={query}&key={YOUTUBE_API_KEY}"
+def safe_translate(text, fallback=""):
+    """Безопасный перевод: если Google Translate заблокирует запрос, вернет оригинал."""
+    if not text:
+        return fallback
     try:
-        res = requests.get(url, timeout=10).json()
+        time.sleep(0.5)
+        return translator.translate(str(text))
+    except Exception as e:
+        print(f"⚠️ Ошибка перевода ({e}). Оставляю оригинал.")
+        return str(text)
+
+def get_youtube_live(query):
+    if not YOUTUBE_API_KEY:
+        return None
+    try:
+        url = "https://www.googleapis.com/youtube/v3/search"
+        params = {
+            "part": "snippet",
+            "eventType": "live",
+            "type": "video",
+            "q": query,
+            "key": YOUTUBE_API_KEY
+        }
+        res = requests.get(url, params=params, timeout=10).json()
         if res.get('items'):
             return f"https://www.youtube.com/watch?v={res['items'][0]['id']['videoId']}"
-    except: pass
+    except Exception as e:
+        print(f"⚠️ Ошибка YouTube API: {e}")
     return None
 
 def get_nasa_image():
-    if not NASA_API_KEY: return "https://www.nasa.gov/wp-content/uploads/2023/03/fgs_stsci-01h072ykf6p2p68zvgq4ay79e0.png"
+    default_img = "https://www.nasa.gov/wp-content/uploads/2023/03/fgs_stsci-01h072ykf6p2p68zvgq4ay79e0.png"
+    if not NASA_API_KEY:
+        return default_img
     try:
         res = requests.get(f"https://api.nasa.gov/planetary/apod?api_key={NASA_API_KEY}", timeout=10).json()
-        return res.get('url') if res.get('media_type') == 'image' else "https://www.nasa.gov/wp-content/uploads/2023/03/fgs_stsci-01h072ykf6p2p68zvgq4ay79e0.png"
-    except: return "https://www.nasa.gov/wp-content/uploads/2023/03/fgs_stsci-01h072ykf6p2p68zvgq4ay79e0.png"
+        return res.get('url') if res.get('media_type') == 'image' else default_img
+    except Exception:
+        return default_img
 
 def main():
     print("🚀 [ЦУП] Анализ предстоящих миссий...")
+    if not TELEGRAM_TOKEN:
+        print("❌ Не задан TELEGRAM_TOKEN!")
+        return
+
     try:
         res = requests.get("https://ll.thespacedevs.com/2.2.0/launch/upcoming/?limit=10", timeout=30).json()
         launches = res.get('results', [])
-    except: return
+    except Exception as e:
+        print(f"❌ Ошибка связи с API запусков: {e}")
+        return
 
     now = datetime.now(timezone.utc)
-    sent_ids = open(DB_FILE, 'r').read().splitlines() if os.path.exists(DB_FILE) else []
+    sent_ids = []
+    if os.path.exists(DB_FILE):
+        with open(DB_FILE, 'r', encoding='utf-8') as f:
+            sent_ids = f.read().splitlines()
 
     for l in launches:
         net = datetime.fromisoformat(l['net'].replace('Z', '+00:00'))
@@ -109,15 +143,18 @@ def main():
 
         if 0 < diff < 1445 and m_key not in sent_ids:
             status = "ФИНАЛЬНЫЙ ОТСЧЕТ (1 ЧАС)" if diff < 70 else "ГОТОВНОСТЬ 24 ЧАСА"
-            prov = l['launch_service_provider']['name']
-            
+            prov = (l.get('launch_service_provider') or {}).get('name') or 'Неизвестно'
+            location = ((l.get('pad') or {}).get('location') or {}).get('name') or 'Неизвестно'
+            mission = l.get('mission') or {}
+            clean_mission = mission.get('description') or 'Научный запуск.'
+
             # Умный поиск видео
             video_url = get_youtube_live(f"{prov} {l['name']} launch")
             if not video_url and l.get('vidURLs'):
-                db_link = l['vidURLs'][0]['url']
-                if "channel" not in db_link and "/c/" not in db_link:
+                db_link = l['vidURLs'][0].get('url', '')
+                if db_link and "channel" not in db_link and "/c/" not in db_link:
                     video_url = db_link
-            
+
             # Создание кнопки, если ссылка найдена
             reply_markup = None
             if video_url:
@@ -129,57 +166,69 @@ def main():
 
             img = l.get('image') or get_nasa_image()
 
-            # --- [ ОБНОВЛЕННЫЙ ТЕКСТ СООБЩЕНИЯ (CAPTION) ] ---
+            # Безопасный перевод + экранирование HTML
+            prov_ru = html.escape(safe_translate(prov, prov))
+            mission_ru = html.escape(safe_translate(clean_mission, 'Научный запуск.'))
+            launch_name = html.escape(l['name'].upper())
+            location_safe = html.escape(location)
+            fact_text = random.choice(MARTI_FACTS)
+
+            # Обрезаем описание, если весь текст превышает лимит Telegram (1024 символа для sendPhoto)
+            if len(mission_ru) > 300:
+                mission_ru = mission_ru[:297] + "..."
+
             caption = (
-                f"🚀 <b>{status}: {l['name'].upper()}</b>\n"
+                f"🚀 <b>{status}: {launch_name}</b>\n"
                 f"─────────────────────\n\n"
-                f"🏢 <b>Организатор:</b> {translator.translate(prov)}\n"
+                f"🏢 <b>Организатор:</b> {prov_ru}\n"
                 f"⏰ <b>Старт:</b> через {int(diff // 60)}ч {int(diff % 60)}мин\n"
-                f"📍 <b>Локация:</b> {l['pad']['location']['name']}\n\n"
-                f"📖 <b>О МИССИИ:</b>\n{translator.translate(l.get('mission', {}).get('description', 'Научный запуск.'))}\n\n"
+                f"📍 <b>Локация:</b> {location_safe}\n\n"
+                f"📖 <b>О МИССИИ:</b>\n{mission_ru}\n\n"
                 f"─────────────────────\n"
                 f"🤖 <b>ИНТЕРЕСНО УЗНАТЬ ПОДРОБНОСТИ?</b>\n"
                 f"👉 <a href='{EXPERT_LINK}'><b>«Пилоты! У нас есть свой бортовой ИИ — Марти! 🐾 Заходите к нему в чат, чтобы растить своего кибер-питомца, генерировать картинки и получать вечернюю секретную сводку новостей прямо в личку</b></a>\n"
                 f"─────────────────────\n\n"
-                f"🐩 <b>СЕКРЕТ ОТ МАРТИ:</b>\n<i>{random.choice(MARTI_FACTS)}</i>\n\n"
+                f"🐩 <b>СЕКРЕТ ОТ МАРТИ:</b>\n<i>{fact_text}</i>\n\n"
                 f"🚀 <a href='https://t.me/vladislav_space'>Дневник юного космонавта</a>"
             )
 
-            # Формирование полезной нагрузки для POST запроса
             payload = {
                 "chat_id": CHANNEL_NAME,
                 "photo": img,
                 "caption": caption,
                 "parse_mode": "HTML"
             }
-            
-            # Если есть кнопка, упаковываем её в JSON строку
+
             if reply_markup:
                 payload["reply_markup"] = json.dumps(reply_markup)
 
-            r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto", json=payload)
-            
+            try:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto",
+                    json=payload,
+                    timeout=15
+                )
+            except Exception as e:
+                print(f"❌ Ошибка сети при отправке в Telegram: {e}")
+                continue
+
             if r.status_code == 200:
-                with open(DB_FILE, 'a') as f: f.write(f"{m_key}\n")
+                with open(DB_FILE, 'a', encoding='utf-8') as f:
+                    f.write(f"{m_key}\n")
                 print(f"✅ Успешно отправлено: {l['name']}")
-               
-# 🟢 ШАГ 2: ПЕРЕДАЧА СИГНАЛА В МОЗГ МАРТИ
+
+                # 🟢 ШАГ 2: ПЕРЕДАЧА СИГНАЛА В МОЗГ МАРТИ
                 try:
-                    # URL твоего Марти на Render
                     marty_url = "https://my-astro-bots.onrender.com/orion_uplink"
-                    
-                    # Формируем чистый текст для дайджеста
-                    # Убираем HTML-теги для базы данных
-                    clean_mission = l.get('mission', {}).get('description', 'Научный запуск.')
                     news_for_marty = f"🚀 Готовится запуск: {l['name']}\n📅 Старт через {int(diff // 60)}ч. Организатор: {prov}.\n📖 {clean_mission}"
-                    
-                    # Отправляем POST запрос Марти
                     requests.post(marty_url, json={"text": news_for_marty}, timeout=10)
                     print("📡 Сигнал о запуске передан Марти!")
                 except Exception as e:
                     print(f"⚠️ Не удалось связаться с Марти: {e}")
-                
+
                 break
+            else:
+                print(f"❌ Ошибка Telegram ({r.status_code}): {r.text}")
 
 if __name__ == '__main__':
     main()
